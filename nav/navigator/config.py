@@ -17,6 +17,10 @@ class Settings(BaseSettings):
     # ── interview upload / sanitizer proxy ──────────────────
     sanitizer_endpoint: str = "http://127.0.0.1:8000/ingest"   # ← canonical
     sanitizer_timeout_s: float = 600.0
+    # Shared secret sent as `Authorization: Bearer <token>` on /ingest.
+    # Must match the sanitizer's SANITIZER_API_TOKEN. Unset = send no
+    # Authorization header (the sanitizer must also be unset).
+    sanitizer_api_token: str | None = None
     max_upload_bytes: int = 100 * 1024 * 1024
 
     # ── chat backend (Ollama) ───────────────────────────────

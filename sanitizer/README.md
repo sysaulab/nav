@@ -8,7 +8,8 @@ model nondeterminism), and every routing decision is recorded in
 `source.route` / `source.converter`.
 
 Sized for a **single-user workstation**: one process, one ingest at a time,
-no auth, no tenant isolation. See [Known limits](#known-limits).
+one shared bearer token (optional), no tenant isolation. See
+[Known limits](#known-limits).
 
 ---
 
@@ -46,15 +47,25 @@ python -m app.main --host 0.0.0.0 --port 9000       # expose on all ifaces
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/ingest` | POST (multipart `file`) | Route and process one upload |
-| `/health` | GET | Liveness — never blocked by ingest |
-| `/ready`  | GET | Readiness — OCR engine loaded |
+| `/ingest` | POST (multipart `file`) | Route and process one upload. Requires the API token when `SANITIZER_API_TOKEN` is set. |
+| `/auth`   | GET | Token-gated configuration probe — a 200 proves the caller's token matches. Used by the navigator's `doc` health pill. |
+| `/health` | GET | Liveness — never blocked by ingest, never authenticated |
+| `/ready`  | GET | Readiness — OCR engine loaded, never authenticated |
 
 `/ingest` is serialized by a module-level lock. Two concurrent uploads will
 queue, not race. `/health` and `/ready` are deliberately outside that lock.
 
 ```bash
+# unauthenticated (SANITIZER_API_TOKEN unset)
 curl -sS -F file=@scan.pdf http://127.0.0.1:8000/ingest | jq .
+
+# authenticated (what the navigator sends)
+curl -sS -H "Authorization: Bearer $SANITIZER_API_TOKEN" \
+     -F file=@scan.pdf http://127.0.0.1:8000/ingest | jq .
+
+# or with a plain API-key header
+curl -sS -H "X-API-Key: $SANITIZER_API_TOKEN" \
+     -F file=@scan.pdf http://127.0.0.1:8000/ingest | jq .
 ```
 
 ### CLI mode
@@ -140,6 +151,11 @@ quarantined, or found nothing:
 }
 ```
 
+`source.converter` names the engine that produced the text. Scanned PDFs
+report `rapidocr` on Linux/Docker and `apple_vision_accurate` on macOS with
+the PyObjC bindings; the field records the engine used for the final page
+(engines are normally the same across a document). See [Routing](#routing).
+
 ### Invariants downstream consumers can rely on
 
 - **Key order** is fixed per schema version: `schema_version`, `document_id`,
@@ -169,10 +185,26 @@ order. First match wins.
 | 1 | `docling_office` | `.odt .ods .odp .doc .xls .ppt .rtf` | docling | ODF + legacy binary + RTF |
 | 2 | `office` | `.docx .xlsx .pptx` | officemd | OOXML, no LibreOffice |
 | 3 | `pdf_native` | `.pdf` with text layer | docling | Digital-born PDF |
-| 3 | `pdf_scanned_ocr` | `.pdf` without text layer | rapidocr | Rasterize at 200 DPI → OCR |
+| 3 | `pdf_scanned_ocr` | `.pdf` without text layer | `apple_vision_accurate` on macOS, else `rapidocr` | Rasterize at 200 DPI → OCR; falls back to RapidOCR if Vision errors |
 | 4 | `image_ocr` | `.png .jpg .jpeg .tif .tiff .bmp .webp .gif` | rapidocr | In-process ONNX |
 | 5 | `text` | `.txt .md .csv .tsv .json .xml .html .htm .log .yaml .yml` | plaintext | UTF-8 decode, lossy |
 | 6 | `quarantine` | anything else | none | `quality.status = "quarantine"` |
+
+**Scanned-PDF OCR is platform-dependent.** On macOS, if the PyObjC bindings
+for `Quartz`, `Vision`, and `Foundation` are importable, scanned PDFs use
+Apple Vision at `.accurate` and report `"converter": "apple_vision_accurate"`.
+Otherwise — and for every image upload — the in-process RapidOCR engine is
+used. A Vision engine error on a page falls back to RapidOCR for that page,
+and `source.converter` records whichever engine produced the output. The
+PyObjC bindings are optional and macOS-only:
+
+```bash
+pip install pyobjc-framework-Vision pyobjc-framework-Quartz
+```
+
+Both OCR paths decode with Pillow first, apply `MAX_IMAGE_PIXELS` (the
+decompression-bomb guard), and downscale the raster to a 2000 px long edge,
+including the bytes handed to Vision.
 
 **PDF text-layer detection** samples the first 3 pages for ≥20 extractable
 characters. If `pypdf` is missing, every PDF goes to the scanned route
@@ -240,6 +272,7 @@ raise them if you have headroom.
 | `SANITIZER_MAX_UPLOAD_BYTES` | `104857600` (100 MiB) | Hard cap on any single ingest, enforced on both HTTP and CLI paths |
 | `SANITIZER_MAX_PAGES` | `500` | Cap on page count for paginated routes; exceeding it quarantines |
 | `SANITIZER_LOW_CONFIDENCE_THRESHOLD` | `0.65` | Blocks with `confidence.min` below this are listed in `rollup.low_confidence_block_ids` (never dropped) |
+| `SANITIZER_API_TOKEN` | unset | Shared secret required on `/ingest` as `Authorization: Bearer <token>` or `X-API-Key: <token>`. Unset = unauthenticated (dev only); the central `compose.yaml` sets it for both sanitizer and navigator. |
 | `SANITIZER_LOG_LEVEL` | `INFO` | `DEBUG` for per-file detail |
 | `XDG_CACHE_HOME` / `HF_HOME` | `~/.cache` | Model cache location (RapidOCR, Docling) |
 
@@ -296,8 +329,10 @@ Explicit non-goals and current constraints. Not bugs — deliberate scope.
   `threading.Lock`. Two concurrent uploads queue; the second sees no
   progress until the first finishes. Do not scale with `--workers` or
   replicas without replacing the lock.
-- **Single user.** No auth, no tenant isolation, no per-tenant limits. Bind
-  to `127.0.0.1` (the default) unless you know what you're exposing.
+- **Single user.** One optional shared token on `/ingest` — not per-caller
+  credentials — and no tenant isolation or per-tenant limits. When
+  `SANITIZER_API_TOKEN` is unset, `/ingest` is unauthenticated. Bind to
+  `127.0.0.1` (the default) unless you know what you're exposing.
 - **Synchronous HTTP handler.** `/ingest` is a `def` (not `async def`), so
   FastAPI runs it in the threadpool. Do not convert it — that would block
   the event loop for the duration of the ingest.
@@ -345,7 +380,8 @@ app/
     image.py           In-process RapidOCR
     text.py            Plain text (UTF-8, lossy)
   ocr/
-    engine.py          RapidOCR wrapper (lazy singleton)
+    engine.py          RapidOCR wrapper (lazy singleton) + OCR dispatch
+    vision_engine.py   Apple Vision (.accurate) wrapper (macOS; optional PyObjC)
     reconcile.py       OCR lines → reading-ordered blocks
 Dockerfile             Pinned Python, CPU-only torch, one worker
 ```

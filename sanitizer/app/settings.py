@@ -36,3 +36,11 @@ MAX_PAGES: int = _int("SANITIZER_MAX_PAGES", 500)
 # Blocks below this confidence are listed in rollup.low_confidence_block_ids.
 # They are never dropped; filtering is the caller's decision.
 LOW_CONFIDENCE_THRESHOLD: float = _float("SANITIZER_LOW_CONFIDENCE_THRESHOLD", 0.65)
+
+# Shared secret required on /ingest when set. The caller presents it as
+# `Authorization: Bearer <token>` (or `X-API-Key: <token>`). Empty/unset
+# disables the check so dev runs and the CLI keep working; compose.yaml
+# wires this and the navigator's NAVIGATOR_SANITIZER_API_TOKEN from the
+# same `SANITIZER_API_TOKEN` value. /health and /ready stay unauthenticated
+# so container healthchecks and liveness probes keep working.
+API_TOKEN: str = os.getenv("SANITIZER_API_TOKEN", "").strip()

@@ -133,13 +133,18 @@ async def _sync_ui_strings(db) -> None:
             added, updated,
         )
 
-async def _http_get(url: str, timeout: float = 2.0) -> tuple[int, bytes]:
+async def _http_get(
+    url: str,
+    timeout: float = 2.0,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, bytes]:
     """GET via urllib, off the event loop. Never raises on HTTPError — returns the code."""
 
     def _do() -> tuple[int, bytes]:
-        req = urllib.request.Request(
-            url, headers={"User-Agent": "local-resource-navigator/0.1"}
-        )
+        request_headers = {"User-Agent": "local-resource-navigator/0.1"}
+        if headers:
+            request_headers.update(headers)
+        req = urllib.request.Request(url, headers=request_headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.status, resp.read()
@@ -336,23 +341,29 @@ def create_app(settings: Settings) -> FastAPI:
         endpoint = settings.sanitizer_endpoint
 
         parts = urllib.parse.urlsplit(endpoint)
-        health_url = urllib.parse.urlunsplit(
-            (parts.scheme, parts.netloc, "/health", "", "")
+        # /auth is token-gated whenever the sanitizer has a token, so this
+        # probe detects a nav<->sanitizer token mismatch rather than only
+        # proving the process is reachable (/health is unauthenticated).
+        auth_url = urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, "/auth", "", "")
         )
+        headers: dict[str, str] = {}
+        if settings.sanitizer_api_token:
+            headers["Authorization"] = f"Bearer {settings.sanitizer_api_token}"
 
         try:
-            code, _ = await _http_get(health_url, timeout=5.0)
+            code, _ = await _http_get(auth_url, timeout=5.0, headers=headers)
             return {
                 "ok": code == 200,
                 "status_code": code,
                 "endpoint": endpoint,
-                "health_url": health_url,
+                "auth_url": auth_url,
             }
         except Exception as e:
             return {
                 "ok": False,
                 "endpoint": endpoint,
-                "health_url": health_url,
+                "auth_url": auth_url,
                 "error": str(e),
             }
 

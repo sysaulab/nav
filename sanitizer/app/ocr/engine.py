@@ -67,6 +67,42 @@ _MAX_LONG_EDGE = 2000   # matches the old HTTP endpoint's cap
 _MIN_LONG_EDGE = 32     # anything smaller is almost certainly garbage
 
 
+def recognize_ocr_bytes(image_bytes: bytes) -> tuple[list[dict], str]:
+    """Run OCR using Apple Vision (.accurate) on macOS when available.
+
+    Falls back to RapidOCR when Vision is unavailable or raises an engine
+    or decode error, so a Vision regression quarantines nothing that
+    RapidOCR could have read. Both paths share `_decode`/`_downscale`,
+    which caps the raster at `_MAX_LONG_EDGE` and enforces PIL's
+    decompression-bomb guard before the OS sees it.
+
+    Returns `(lines, converter_name)`.
+    """
+    from app.ocr.vision_engine import is_vision_available, vision_ocr_engine
+
+    if is_vision_available():
+        # A PIL decode failure here means RapidOCR cannot read it either,
+        # so let OcrDecodeError propagate. Only Vision's own failures fall
+        # back to RapidOCR.
+        prepared = _prepare_for_vision(image_bytes)
+        try:
+            lines = vision_ocr_engine.recognize(prepared)
+            return lines, "apple_vision_accurate"
+        except (OcrDecodeError, OcrEngineError) as e:
+            log.warning("ocr.vision_failed falling back to rapidocr: %s", e)
+
+    return ocr_engine.recognize(image_bytes), "rapidocr"
+
+
+def _prepare_for_vision(image_bytes: bytes) -> bytes:
+    """Decode, bomb-check, downscale, and re-encode image bytes for Vision."""
+    arr = _downscale(_decode(image_bytes), _MAX_LONG_EDGE)
+    rgb = arr[:, :, ::-1]                          # BGR -> RGB for PIL
+    buf = io.BytesIO()
+    Image.fromarray(rgb, mode="RGB").save(buf, format="PNG")
+    return buf.getvalue()
+
+
 # --------------------------------------------------------------------------
 # Engine
 # --------------------------------------------------------------------------
@@ -165,7 +201,8 @@ def _decode(image_bytes: bytes) -> np.ndarray:
     try:
         img = Image.open(io.BytesIO(image_bytes))
         img.load()                          # forces full decode; surfaces truncation
-    except (UnidentifiedImageError, OSError, ValueError) as e:
+    except (UnidentifiedImageError, OSError, ValueError,
+            Image.DecompressionBombError) as e:
         raise OcrDecodeError(f"cannot decode image: {e}") from e
 
     # RapidOCR's detector expects 3-channel BGR. Convert regardless of

@@ -68,6 +68,8 @@ docker compose logs -f postgres         # if nav fails to connect
 
 Open **`http://localhost`** — that's the public UI. Open **`http://localhost:8008`** for the admin UI; sign in with the `NAVIGATOR_ADMIN_TOKEN` set in your `.env` (compose default: `dev-admin-token-change-me`). The status pills at the bottom of the welcome page should turn green for `nav`, `doc`, `geo`, `llm`, and `sql`. A pill that stays red names the endpoint it failed to reach; that's the fastest way to spot a mis-set environment variable.
 
+The sanitizer's `/ingest` is additionally gated by `SANITIZER_API_TOKEN` (compose default: `dev-sanitizer-token-change-me`). `compose.yaml` passes that one value to both the sanitizer and `nav`, so no UI configuration is needed; setting it in `.env` rotates both ends together. `/health` and `/ready` stay open for the container healthcheck; the `doc` pill probes the token-gated `/auth` endpoint, so a nav↔sanitizer token mismatch turns it red instead of failing only on upload.
+
 ---
 
 ## INSTALL — smoke test
@@ -121,6 +123,8 @@ python -m navigator --host 127.0.0.1 --port 8001
 ```
 
 `NAVIGATOR_DATABASE_URL` is **required**. There is no SQLite fallback — `Settings()` raises at construction if the env var is unset (or `--db-url` isn't passed), which is what makes the failure mode loud instead of silent.
+
+In dev mode the ingest token is optional: if you start the sanitizer with `SANITIZER_API_TOKEN=…`, start the navigator with the same value as `NAVIGATOR_SANITIZER_API_TOKEN=…`. With both unset, `/ingest` is unauthenticated (the sanitizer logs `auth.disabled` at startup). The compose stack always sets both from one variable.
 
 **Photon** (port 2322, if you're not using the compose stack):
 ```bash
@@ -181,6 +185,7 @@ Nothing is global except the service directory itself and the model registry —
 - **Documents die with their session.** `ondelete="CASCADE"` on `SessionDocument.session_id` is enforced natively by Postgres.
 - **Prompt context is per-session.** `_build_chat_context` re-queries documents, origin, and nearby services fresh for every chat turn. There is no shared prompt state.
 - **Admin routes are bearer-gated.** Everything under `/admin-api/*` requires `Authorization: Bearer <NAVIGATOR_ADMIN_TOKEN>`. If `NAVIGATOR_ADMIN_TOKEN` is unset, every admin call returns 503 — the admin surface is unavailable, not open.
+- **Sanitizer ingest is token-gated.** `POST /ingest` requires `Authorization: Bearer <SANITIZER_API_TOKEN>` (or `X-API-Key`) whenever the sanitizer has `SANITIZER_API_TOKEN` set. The navigator sends `NAVIGATOR_SANITIZER_API_TOKEN`; `compose.yaml` seeds both from the same variable. Unset on the sanitizer means the check is skipped, which is only appropriate for local dev. `/health` and `/ready` are never gated.
 
 ---
 
@@ -287,6 +292,7 @@ Navigator defaults worth knowing (from `nav/navigator/config.py`):
 | `NAVIGATOR_DATABASE_URL` | **required** | Postgres DSN. No default — `Settings()` raises at construction if unset. Example: `postgresql+asyncpg://navigator:pw@postgres:5432/navigator` |
 | `NAVIGATOR_SANITIZER_ENDPOINT` | `http://127.0.0.1:8000/ingest` | Sanitizer POST target |
 | `NAVIGATOR_SANITIZER_TIMEOUT_S` | `600` | Per-upload timeout |
+| `NAVIGATOR_SANITIZER_API_TOKEN` | `None` | Bearer token sent to `/ingest`. Must match the sanitizer's `SANITIZER_API_TOKEN`; unset = no `Authorization` header. |
 | `NAVIGATOR_PHOTON_ENDPOINT` | `http://127.0.0.1:2322` | Geocoder base URL |
 | `NAVIGATOR_OLLAMA_ENDPOINT` | `http://127.0.0.1:11434` | Ollama base URL (used when the model spec's endpoint is empty) |
 | `NAVIGATOR_OLLAMA_MODEL` | `gemma4:e4b` | **Legacy.** Informational only — appears in `/api/health`, never consulted by chat. |
@@ -307,7 +313,9 @@ Navigator defaults worth knowing (from `nav/navigator/config.py`):
 | `NAVIGATOR_DEFAULT_CHAT_MODEL_ID` | `None` | Seed default chat model id |
 | `NAVIGATOR_DEFAULT_FINALIZE_MODEL_ID` | `None` | Seed default finalize model id |
 
-Sanitizer defaults (see `sanitizer/README.md`): `SANITIZER_MAX_UPLOAD_BYTES = 100 MiB`, `SANITIZER_MAX_PAGES = 500`, `SANITIZER_LOW_CONFIDENCE_THRESHOLD = 0.65`. All safety valves, not functional constraints.
+Sanitizer defaults (see `sanitizer/README.md`): `SANITIZER_MAX_UPLOAD_BYTES = 100 MiB`, `SANITIZER_MAX_PAGES = 500`, `SANITIZER_LOW_CONFIDENCE_THRESHOLD = 0.65`, `SANITIZER_API_TOKEN = None` (unset = `/ingest` unauthenticated). The first three are safety valves, not functional constraints.
+
+`compose.yaml` wires `SANITIZER_API_TOKEN` into both the sanitizer (`SANITIZER_API_TOKEN`) and the navigator (`NAVIGATOR_SANITIZER_API_TOKEN`) from a single value. Override it in `.env` to rotate; restart both services (`docker compose up -d`) since neither rereads env at runtime.
 
 CLI flags for `python -m navigator` (`nav/navigator/main.py`): `--host`, `--port`, `--db-url`, `--ingest-server-endpoint`, `--photon-endpoint`. Each `--*` flag is an override on top of the env-derived `Settings()`. `--db-url` is how a dev run can supply a database URL without setting the env var.
 

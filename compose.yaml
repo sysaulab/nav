@@ -39,6 +39,11 @@ services:
       SANITIZER_MAX_UPLOAD_BYTES: "104857600"
       SANITIZER_MAX_PAGES: "500"
       SANITIZER_LOW_CONFIDENCE_THRESHOLD: "0.65"
+      # Shared secret for POST /ingest, presented as
+      # `Authorization: Bearer <token>`. The nav service below gets the
+      # same value, so overriding SANITIZER_API_TOKEN in .env rotates
+      # both. /health and /ready stay open for the healthcheck.
+      SANITIZER_API_TOKEN: "${SANITIZER_API_TOKEN:-dev-sanitizer-token-change-me}"
     restart: unless-stopped
 
   # ── Navigator (interview orchestration) ──────────────────
@@ -54,6 +59,9 @@ services:
     environment:
       NAVIGATOR_DATABASE_URL: "postgresql+asyncpg://navigator:${POSTGRES_PASSWORD:-dev-only-change-me}@postgres:5432/navigator"
       NAVIGATOR_SANITIZER_ENDPOINT: "http://sanitizer:8000/ingest"
+      # Must match the sanitizer's SANITIZER_API_TOKEN (same compose
+      # variable, so one value configures both sides).
+      NAVIGATOR_SANITIZER_API_TOKEN: "${SANITIZER_API_TOKEN:-dev-sanitizer-token-change-me}"
       NAVIGATOR_PHOTON_ENDPOINT: "http://photon:2322"
       TZ: "${TZ:-America/Vancouver}"
       # Nominatim is not part of the pilot stack. All geocoding goes

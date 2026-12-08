@@ -531,6 +531,10 @@ async def upload_document(
 
     filename = file.filename or "upload"
 
+    headers = {}
+    if cfg.sanitizer_api_token:
+        headers["Authorization"] = f"Bearer {cfg.sanitizer_api_token}"
+
     try:
         async with httpx.AsyncClient(timeout=cfg.sanitizer_timeout_s) as client:
             resp = await client.post(
@@ -542,10 +546,23 @@ async def upload_document(
                         file.content_type or "application/octet-stream",
                     )
                 },
+                headers=headers,
             )
     except httpx.RequestError as e:
         raise HTTPException(502, f"sanitizer unreachable: {e}")
 
+    if resp.status_code in (401, 403):
+        log.error(
+            "sanitizer.auth_rejected status=%s endpoint=%s — check that "
+            "SANITIZER_API_TOKEN and NAVIGATOR_SANITIZER_API_TOKEN match",
+            resp.status_code, cfg.sanitizer_endpoint,
+        )
+        raise HTTPException(
+            503,
+            "sanitizer rejected the navigator's API token; "
+            "check that SANITIZER_API_TOKEN and "
+            "NAVIGATOR_SANITIZER_API_TOKEN are set to the same value",
+        )
     if resp.status_code == 413:
         raise HTTPException(413, "sanitizer rejected: too large")
     if resp.status_code >= 500:

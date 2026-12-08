@@ -3,7 +3,7 @@
 Two routes, selected by a text-layer heuristic:
 
     native   digital-born (extractable text) -> docling
-    scanned  no extractable text             -> pymupdf rasterize + RapidOCR
+    scanned  no extractable text             -> pymupdf rasterize + OCR (Vision on macOS, RapidOCR fallback)
 
 Both enforce MAX_PAGES. On the scanned route the check runs against the
 cheap len(pdf) before any rasterization. A blank scanned page yields a
@@ -18,8 +18,9 @@ from typing import Optional
 from app.handlers.docling import handle_docling
 from app.handlers.quarantine import quarantine
 from app.models import Block, Document, Page, rollup
-from app.ocr.engine import OcrDecodeError, OcrEngineError, ocr_engine
+from app.ocr.engine import OcrDecodeError, OcrEngineError, recognize_ocr_bytes
 from app.ocr.reconcile import reconcile_ocr_lines
+from app.ocr.vision_engine import is_vision_available
 from app.settings import MAX_PAGES
 
 
@@ -66,12 +67,14 @@ def _pdf_scanned(
     path: Path, raw: bytes, doc_id: str,
     declared: Optional[str], sniffed: Optional[str],
 ) -> Document:
+    default_converter = "apple_vision_accurate" if is_vision_available() else "rapidocr"
+
     try:
         import pymupdf
     except ImportError:
         return quarantine(
             doc_id, path, declared, sniffed,
-            route="pdf_scanned_ocr", converter="rapidocr",
+            route="pdf_scanned_ocr", converter=default_converter,
             reason="pymupdf_not_installed — pip install pymupdf",
         )
 
@@ -80,7 +83,7 @@ def _pdf_scanned(
     except Exception as e:
         return quarantine(
             doc_id, path, declared, sniffed,
-            route="pdf_scanned_ocr", converter="rapidocr",
+            route="pdf_scanned_ocr", converter=default_converter,
             reason=f"pymupdf_open_error: {e}",
         )
 
@@ -89,10 +92,11 @@ def _pdf_scanned(
         pdf.close()
         return quarantine(
             doc_id, path, declared, sniffed,
-            route="pdf_scanned_ocr", converter="rapidocr",
+            route="pdf_scanned_ocr", converter=default_converter,
             reason=f"too_many_pages: {page_count} > {MAX_PAGES}",
         )
 
+    converter_used = default_converter
     pages: list[Page] = []
     try:
         for page_index in range(page_count):
@@ -105,22 +109,22 @@ def _pdf_scanned(
             except Exception as e:
                 return quarantine(
                     doc_id, path, declared, sniffed,
-                    route="pdf_scanned_ocr", converter="rapidocr",
+                    route="pdf_scanned_ocr", converter=converter_used,
                     reason=f"pdf_rasterize_error: page={page_index + 1} {e}",
                 )
 
             try:
-                lines = ocr_engine.recognize(png_bytes)
+                lines, converter_used = recognize_ocr_bytes(png_bytes)
             except OcrDecodeError as e:
                 return quarantine(
                     doc_id, path, declared, sniffed,
-                    route="pdf_scanned_ocr", converter="rapidocr",
+                    route="pdf_scanned_ocr", converter=converter_used,
                     reason=f"image_decode_error: page={page_index + 1} {e}",
                 )
             except OcrEngineError as e:
                 return quarantine(
                     doc_id, path, declared, sniffed,
-                    route="pdf_scanned_ocr", converter="rapidocr",
+                    route="pdf_scanned_ocr", converter=converter_used,
                     reason=f"ocr_engine_error: page={page_index + 1} {e}",
                 )
 
@@ -147,7 +151,7 @@ def _pdf_scanned(
             "mime_type_declared": declared,
             "mime_type_sniffed": sniffed,
             "route": "pdf_scanned_ocr",
-            "converter": "rapidocr",
+            "converter": converter_used,
             "page_count": len(pages),
         },
         text=full_text,

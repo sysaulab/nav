@@ -41,6 +41,7 @@ import argparse
 import json
 import logging
 import os
+import secrets
 import sys
 import textwrap
 import threading
@@ -53,7 +54,7 @@ from starlette.responses import JSONResponse
 
 from app.ocr.engine import ocr_engine
 from app.router import route_bytes
-from app.settings import MAX_UPLOAD_BYTES
+from app.settings import API_TOKEN, MAX_UPLOAD_BYTES
 
 
 # --------------------------------------------------------------------------
@@ -72,6 +73,7 @@ EXIT_OTHER_ERROR = 1000
 # --------------------------------------------------------------------------
 
 log = logging.getLogger("sanitizer.cli")
+server_log = logging.getLogger("sanitizer.server")
 
 
 def _setup_logging() -> None:
@@ -175,27 +177,79 @@ def _read_bounded(upload: UploadFile, limit: int) -> bytes:
     return raw
 
 
+AUTH_PATHS = frozenset({"/ingest", "/auth"})
+
+
+def _presented_token(authorization: str | None, x_api_key: str | None) -> str:
+    """Extract the caller's token from Bearer auth or an API-key header."""
+    if authorization:
+        scheme, _, value = authorization.partition(" ")
+        if scheme.lower() == "bearer":
+            return value.strip()
+    if x_api_key:
+        return x_api_key.strip()
+    return ""
+
+
+class ApiTokenGate(BaseHTTPMiddleware):
+    """Reject unauthenticated `AUTH_PATHS` requests before the body is read.
+
+    This is deliberately middleware, not a FastAPI dependency: FastAPI
+    parses the multipart body (`request.form()`) before resolving
+    dependencies, so a dependency would let an unauthenticated caller
+    spool an unbounded body to disk before receiving 401. Registered after
+    `ContentLengthLimit` so it is the outermost user middleware and wins.
+    """
+
+    def __init__(self, app, *, token: str, paths: frozenset[str]):
+        super().__init__(app)
+        self.token = token
+        self.paths = paths
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path.rstrip("/") or "/"
+        if self.token and path in self.paths:
+            supplied = _presented_token(
+                request.headers.get("authorization"),
+                request.headers.get("x-api-key"),
+            )
+            if not supplied or not secrets.compare_digest(
+                supplied.encode("utf-8"), self.token.encode("utf-8")
+            ):
+                return JSONResponse(
+                    {"detail": "invalid or missing API token"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
+
+
 app.add_middleware(
     ContentLengthLimit,
     limit=MAX_UPLOAD_BYTES,
     paths=frozenset({"/ingest"}),
 )
+# Added last => outermost, so the token check runs before the body is read
+# and before ContentLengthLimit inspects it.
+app.add_middleware(ApiTokenGate, token=API_TOKEN, paths=AUTH_PATHS)
 
 
 @app.on_event("startup")
 def _warm_ocr_engine() -> None:
-    """Force-load RapidOCR models so /ready is honest about state.
+    """Warm RapidOCR so /ready reflects reality and the first upload is fast.
 
-    OcrEngine.__init__ only sets self._engine = None; the actual ONNX
-    model load (~100 MB, several seconds) happens lazily on the first
-    recognize() call. Without this warm-up, /ready would return 200
-    while the first real ingest still paid model-load latency.
-
-    If the model fails to load, OcrEngineError propagates and uvicorn
-    fails startup — loud and searchable, better than serving 500s from
-    a "ready" service. The Dockerfile's HEALTHCHECK start-period (30s)
-    covers the warm-up window.
+    OcrEngine.__init__ only sets self._engine = None; the ONNX models load
+    lazily on the first recognize(). Image uploads always go through
+    RapidOCR (Vision is only used for scanned PDFs), so warm it even when
+    Apple Vision is available. A broken RapidOCR install fails startup
+    loudly instead of surfacing as a 500 on the first image.
     """
+    if not API_TOKEN:
+        server_log.warning(
+            "auth.disabled: SANITIZER_API_TOKEN is unset; /ingest accepts "
+            "unauthenticated requests"
+        )
+
     ocr_engine._get()
 
 
@@ -211,6 +265,17 @@ def ready():
     # Docling is imported lazily inside its handler and is not checked
     # here — the first docling-routed upload pays model-load cost.
     return {"status": "ready", "ocr_engine": "loaded"}
+
+
+@app.get("/auth")
+def auth_check():
+    """Token-gated configuration probe for the navigator's health check.
+
+    ApiTokenGate enforces SANITIZER_API_TOKEN on this path, so a 200 means
+    the caller's token matches. With no token configured the gate is a
+    no-op and this returns 200 to everyone.
+    """
+    return {"status": "ok"}
 
 
 @app.post("/ingest")
