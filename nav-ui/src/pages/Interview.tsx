@@ -34,6 +34,13 @@ export default function Interview() {
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
 
+  // ── chat auto-scroll ─────────────────────────────────────────
+  const chatScrollRef = useRef<HTMLDivElement>(null)
+  // True when the user is close enough to the bottom that new content
+  // should keep them pinned there. Flipped to false the moment they
+  // scroll up to read history, so we don't yank them back down.
+  const chatPinnedRef = useRef(true)
+
   // Final plan
   const [plan, setPlan] = useState<string | null>(null)
   const [planning, setPlanning] = useState(false)
@@ -130,6 +137,27 @@ export default function Interview() {
       .then(setContext)
       .catch(() => {})
   }, [chat, session, streaming])
+
+  // ── chat auto-scroll effect ──────────────────────────────────
+  // 'auto' during streaming because chunks land every ~50 ms and a
+  // smooth animation per chunk visibly stutters; 'smooth' for the
+  // quieter transitions (user send, final message).
+  useEffect(() => {
+    const el = chatScrollRef.current
+    if (!el || !chatPinnedRef.current) return
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: streaming ? 'auto' : 'smooth',
+    })
+  }, [chat, streaming])
+
+  function onChatScroll() {
+    const el = chatScrollRef.current
+    if (!el) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    // 80 px fudge keeps the pin on while a line wraps or a card expands.
+    chatPinnedRef.current = distance < 80
+  }
 
   const ACCEPT =
     '.rtf,.pdf,.txt,.md,.docx,.odt,.ods,.odp,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp,.gif,.xlsx,.pptx'
@@ -275,6 +303,9 @@ export default function Interview() {
       .map((i) => ({ role: i.role, content: i.content }))
     const apiMessages = [...priorMessages, userMsg]
 
+    // The user just committed a message — they want to see the reply,
+    // even if they'd scrolled up to reread something first.
+    chatPinnedRef.current = true
     setChat((prev) => [
       ...prev,
       { kind: 'message', role: 'user', content: userMsg.content },
@@ -619,7 +650,12 @@ export default function Interview() {
 
         <div className="mt-6 grid gap-6 lg:grid-cols-[3fr_2fr]">
           <section className="flex flex-col rounded-xl border border-slate-200 bg-white">
-            <div className="flex-1 space-y-4 overflow-y-auto p-5" style={{ maxHeight: '60vh' }}>
+            <div
+              ref={chatScrollRef}
+              onScroll={onChatScroll}
+              className="flex-1 space-y-4 overflow-y-auto p-5"
+              style={{ maxHeight: '60vh' }}
+            >
               {chat.length === 0 && (
                 <p className="text-sm text-slate-500">{t('chat.empty_prompt')}</p>
               )}

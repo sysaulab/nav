@@ -8,3 +8,12 @@ nav-server/navigator.db-wal
 /web-ui/node_modules
 ingest-server/src/m4bmaker/
 /sanitizer/src/m4bmaker
+/nav/navigator/__pycache__
+/nav/navigator/ai/__pycache__
+/nav/navigator/routers/__pycache__
+/nav/navigator/routers/__pycache__
+/sanitizer/app/__pycache__
+/sanitizer/app/ocr/__pycache__
+/sanitizer/app/handlers/__pycache__
+/nav/tests/__pycache__
+/nav/navigator/routers/__pycache__
