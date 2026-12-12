@@ -135,6 +135,7 @@ services:
     build: ./nav-ui
     ports: ["80:80"]
     depends_on: [nav]
+    restart: unless-stopped
 
   # ── Admin UI ─────────────────────────────────────────────
   # Protected by NAVIGATOR_ADMIN_TOKEN (bearer). Reachable on :8008
